@@ -7,6 +7,10 @@ import { getFile } from '../lib/storage.js';
 const router = Router();
 
 const PAID = ['PAID', 'BYPASSED'];
+const STORE_STAFF = ['MANAGER', 'FRANCHISE'];
+
+// True when a manager or franchise partner works at the store fulfilling this order.
+const worksAtStore = (user, order) => STORE_STAFF.includes(user.role) && Boolean(user.storeId) && order.storeId === user.storeId;
 
 // GET /api/download/asset?provider=&key=  -> public marketing assets (paper covers only)
 router.get(
@@ -50,21 +54,25 @@ router.get(
 );
 
 // GET /api/download/document/:documentId
-// Owner (the uploading user), a MANAGER (to print), or ADMIN.
+// Owner (the uploading user), ADMIN, or staff of a store printing it.
 router.get(
   '/document/:documentId',
   requireAuth,
   asyncHandler(async (req, res) => {
     const doc = await prisma.document.findUnique({ where: { id: req.params.documentId } });
     if (!doc) throw new ApiError(404, 'Document not found');
-    const isPrivileged = req.user.role === 'ADMIN' || req.user.role === 'MANAGER';
-    if (!isPrivileged && doc.userId !== req.user.id) throw new ApiError(403, 'Forbidden');
+    // An edit of a bought paper stays print-only for its owner, like the paper itself.
+    let allowed = req.user.role === 'ADMIN' || (doc.userId === req.user.id && !doc.sourcePaperId);
+    if (!allowed && STORE_STAFF.includes(req.user.role) && req.user.storeId) {
+      allowed = Boolean(await prisma.orderItem.findFirst({ where: { documentId: doc.id, order: { storeId: req.user.storeId } }, select: { id: true } }));
+    }
+    if (!allowed) throw new ApiError(403, 'Forbidden');
     await streamStored(res, { provider: doc.storageProvider, key: doc.fileKey, fileName: doc.fileName });
   })
 );
 
 // GET /api/download/order-item/:itemId
-// Fetch the printable file behind an order item. MANAGER/ADMIN always; owner if paid.
+// Fetch the printable file behind an order item. ADMIN always; the fulfilling store's staff; owner if paid.
 router.get(
   '/order-item/:itemId',
   requireAuth,
@@ -75,13 +83,15 @@ router.get(
     });
     if (!item) throw new ApiError(404, 'Order item not found');
 
-    const isPrivileged = req.user.role === 'ADMIN' || req.user.role === 'MANAGER';
+    const isPrivileged = req.user.role === 'ADMIN' || worksAtStore(req.user, item.order);
     if (!isPrivileged) {
+      if (STORE_STAFF.includes(req.user.role)) throw new ApiError(403, 'This order belongs to another store.');
       if (item.order.userId !== req.user.id) throw new ApiError(403, 'Forbidden');
       if (!PAID.includes(item.order.paymentStatus)) throw new ApiError(403, 'Order is not paid');
       // Buyers may re-download only their OWN uploaded documents. Papers (bought or
       // printed) are never downloadable by the buyer — they are view-only.
       if (item.paperId) throw new ApiError(403, 'Papers are view-only. Open the reader to view this paper.');
+      if (item.document?.sourcePaperId) throw new ApiError(403, 'Edited papers can be printed but not downloaded.');
     }
 
     if (item.paper) {

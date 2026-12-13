@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { customAlphabet } from 'nanoid';
 import prisma from '../lib/prisma.js';
 import { asyncHandler, ApiError } from '../middleware/error.js';
-import { requireAuth } from '../middleware/auth.js';
+import { requireAuth, requireCustomer } from '../middleware/auth.js';
 import { validate } from '../utils/validate.js';
 import { effectivePaperPrice, evaluateCoupon, computePrintCost, money, seriesQuote } from '../utils/pricing.js';
 import { serializeOrder, serializePaper, serializeTestSeries } from '../utils/serializers.js';
@@ -11,7 +11,7 @@ import { createPaymentOrder, verifyPaymentSignature } from '../lib/razorpay.js';
 import { signToken, verifyToken } from '../lib/jwt.js';
 import { getPrintConfig } from './config.routes.js';
 import { logger } from '../lib/logger.js';
-import { getDefaultStoreId } from '../lib/stores.js';
+import { routeOrder, financeSplit, autoAssign } from '../lib/stores.js';
 import { parsePagination, paginate } from '../utils/pagination.js';
 
 const router = Router();
@@ -27,6 +27,9 @@ const shippingSchema = z.object({
   city: z.string().min(2),
   state: z.string().min(2),
   pincode: z.string().min(3),
+  // Set when the customer shares their current location at checkout.
+  lat: z.number().min(-90).max(90).optional(),
+  lng: z.number().min(-180).max(180).optional(),
 });
 
 // A single unified item. `mode` says what it is; one bag can mix all three.
@@ -142,6 +145,7 @@ async function buildItems(items, userId) {
 router.post(
   '/',
   requireAuth,
+  requireCustomer,
   validate(createSchema),
   asyncHandler(async (req, res) => {
     const { items, couponCode, shipping, notes } = req.body;
@@ -168,8 +172,10 @@ router.post(
     }
     const total = money(subtotal - discount);
 
-    // Only orders with something to print are routed to the (single) default store.
-    const storeId = hasPrint ? await getDefaultStoreId() : null;
+    // Only orders with something to print go to a store: the nearest one that covers the address.
+    const route = hasPrint ? await routeOrder(shipping) : null;
+    const storeId = route ? route.store.id : null;
+    const finance = financeSplit(route?.store, built, subtotal, discount);
     const orderNumber = `CC-${orderNo()}`;
 
     // Payment intent (Razorpay or bypass)
@@ -198,6 +204,8 @@ router.post(
       shipping,
       notes: notes || null,
       razorpayOrderId: payment.id,
+      route: route ? { routedBy: route.routedBy, routeDistanceKm: route.routeDistanceKm, shipLat: route.shipLat, shipLng: route.shipLng, locationSource: route.locationSource } : null,
+      finance,
     });
 
     logger.event('order.intent', { orderNumber, userId: req.user.id, type, total });
@@ -221,6 +229,7 @@ router.post(
 router.post(
   '/verify',
   requireAuth,
+  requireCustomer,
   validate(
     z.object({
       token: z.string(),
@@ -286,6 +295,10 @@ router.post(
           shipCity: s.city,
           shipState: s.state,
           shipPincode: s.pincode,
+          ...(draft.route || {}),
+          ...(draft.finance
+            ? { printAmount: draft.finance.printAmount, commissionPct: draft.finance.commissionPct, platformCut: draft.finance.platformCut, storeEarning: draft.finance.storeEarning }
+            : {}),
           notes: draft.notes,
           items: { create: draft.items },
         },
@@ -293,7 +306,8 @@ router.post(
       });
     });
 
-    logger.event('order.paid', { orderId: created.id, orderNumber: created.orderNumber, method: bypass ? 'bypass' : 'razorpay' });
+    logger.event('order.paid', { orderId: created.id, orderNumber: created.orderNumber, method: bypass ? 'bypass' : 'razorpay', storeId: created.storeId, routedBy: created.routedBy });
+    await autoAssign(created.id).catch((e) => logger.event('order.assign.failed', { orderId: created.id, error: e.message }));
     res.status(201).json({ order: serializeOrder(created), paid: true });
   })
 );
@@ -302,6 +316,7 @@ router.post(
 router.get(
   '/paper/:paperId/owned',
   requireAuth,
+  requireCustomer,
   asyncHandler(async (req, res) => {
     const owned = await prisma.order.findFirst({
       where: {
@@ -319,6 +334,7 @@ router.get(
 router.get(
   '/owned-ids',
   requireAuth,
+  requireCustomer,
   asyncHandler(async (req, res) => {
     const items = await prisma.orderItem.findMany({
       where: { paperId: { not: null }, kind: 'PAPER', order: { userId: req.user.id, paymentStatus: { in: PAID } } },
@@ -333,6 +349,7 @@ router.get(
 router.get(
   '/library',
   requireAuth,
+  requireCustomer,
   asyncHandler(async (req, res) => {
     const items = await prisma.orderItem.findMany({
       where: { paperId: { not: null }, kind: 'PAPER', order: { userId: req.user.id, paymentStatus: { in: PAID } } },
@@ -355,6 +372,7 @@ router.get(
 router.get(
   '/series/:seriesId/quote',
   requireAuth,
+  requireCustomer,
   asyncHandler(async (req, res) => {
     const series = await prisma.testSeries.findFirst({
       where: { OR: [{ id: req.params.seriesId }, { slug: req.params.seriesId }], isActive: true },
@@ -386,6 +404,7 @@ router.get(
 router.get(
   '/material',
   requireAuth,
+  requireCustomer,
   asyncHandler(async (req, res) => {
     const userId = req.user.id;
     const items = await prisma.orderItem.findMany({
@@ -424,6 +443,7 @@ router.get(
 router.get(
   '/',
   requireAuth,
+  requireCustomer,
   asyncHandler(async (req, res) => {
     const { q, type, from, to } = req.query;
     const where = { userId: req.user.id };
@@ -447,7 +467,7 @@ router.get(
         orderBy: { createdAt: 'desc' },
         skip,
         take,
-        include: { items: { include: { paper: { select: { viewable: true, slug: true } } } } },
+        include: { items: { include: { paper: { select: { viewable: true, slug: true } }, document: { select: { sourcePaperId: true } } } } },
       }),
       prisma.order.count({ where }),
     ]);
@@ -459,10 +479,11 @@ router.get(
 router.get(
   '/:id',
   requireAuth,
+  requireCustomer,
   asyncHandler(async (req, res) => {
     const order = await prisma.order.findFirst({
       where: { id: req.params.id, userId: req.user.id },
-      include: { items: { include: { paper: { select: { viewable: true, slug: true } } } }, user: true },
+      include: { items: { include: { paper: { select: { viewable: true, slug: true } }, document: { select: { sourcePaperId: true } } } }, user: true },
     });
     if (!order) throw new ApiError(404, 'Order not found');
     res.json({ data: serializeOrder(order) });

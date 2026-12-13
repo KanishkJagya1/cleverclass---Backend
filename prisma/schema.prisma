@@ -12,7 +12,21 @@ datasource db {
 enum Role {
   USER
   MANAGER
+  FRANCHISE
   ADMIN
+}
+
+enum StoreType {
+  INHOUSE
+  FRANCHISE
+}
+
+// How an order's fulfilling store was chosen.
+enum RouteMethod {
+  PINCODE_LIST
+  NEAREST
+  FALLBACK
+  MANUAL
 }
 
 enum DiscountType {
@@ -22,8 +36,8 @@ enum DiscountType {
 
 enum OrderType {
   PURCHASE // buy only: ready-made question papers / bundles (digital)
-  PRINT    // print only: catalog papers and/or uploaded documents
-  MIXED    // buy + print in a single order
+  PRINT // print only: catalog papers and/or uploaded documents
+  MIXED // buy + print in a single order
 }
 
 enum OrderStatus {
@@ -58,6 +72,12 @@ enum ItemKind {
   PRINT
 }
 
+enum DraftKind {
+  PAPER
+  DOCUMENT
+  GENERATED
+}
+
 enum StorageProvider {
   LOCAL
   S3
@@ -65,30 +85,32 @@ enum StorageProvider {
 }
 
 model User {
-  id           String   @id @default(cuid())
-  name         String
-  email        String   @unique
-  phone        String?
-  passwordHash String?  // null for accounts created via Google sign-in
-  googleId     String?  @unique
-  avatar       String?
-  role         Role     @default(USER)
-  isActive     Boolean  @default(true)
+  id               String   @id @default(cuid())
+  name             String
+  email            String   @unique
+  phone            String?
+  passwordHash     String? // null for accounts created via Google sign-in
+  googleId         String?  @unique
+  avatar           String?
+  role             Role     @default(USER)
+  isActive         Boolean  @default(true)
   // The store a MANAGER belongs to (null for USER/ADMIN). There is a single
   // default store, so every manager belongs to it.
-  storeId      String?
-  store        Store?   @relation(fields: [storeId], references: [id])
+  storeId          String?
+  store            Store?   @relation(fields: [storeId], references: [id])
   // A MANAGER is either PRIMARY (can set print pricing, add/remove managers,
   // and see the priced print-order record) or ORDINARY (fulfilment queue only).
   // Ignored for USER/ADMIN.
-  isPrimaryManager Boolean @default(false)
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  isPrimaryManager Boolean  @default(false)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
 
-  orders           Order[]
-  documents        Document[]
-  priceRequests    PriceChangeRequest[] @relation("PriceRequestCreatedBy")
-  priceEvents      PriceChangeEvent[]   @relation("PriceEventChangedBy")
+  orders         Order[]              @relation("OrderCustomer")
+  assignedOrders Order[]              @relation("OrderAssignee")
+  documents      Document[]
+  drafts         Draft[]
+  priceRequests  PriceChangeRequest[] @relation("PriceRequestCreatedBy")
+  priceEvents    PriceChangeEvent[]   @relation("PriceEventChangedBy")
 
   @@index([storeId])
 }
@@ -96,12 +118,12 @@ model User {
 // An admin's request to the store's primary manager to change print pricing.
 // Shown as a notification on the manager's Print Pricing page.
 model PriceChangeRequest {
-  id          String   @id @default(cuid())
+  id          String    @id @default(cuid())
   message     String
-  status      String   @default("OPEN") // OPEN | RESOLVED
+  status      String    @default("OPEN") // OPEN | RESOLVED
   createdById String
-  createdBy   User     @relation("PriceRequestCreatedBy", fields: [createdById], references: [id])
-  createdAt   DateTime @default(now())
+  createdBy   User      @relation("PriceRequestCreatedBy", fields: [createdById], references: [id])
+  createdAt   DateTime  @default(now())
   resolvedAt  DateTime?
 
   @@index([status])
@@ -123,15 +145,27 @@ model PriceChangeEvent {
 
 // A physical store/branch that fulfils (prints & delivers) orders.
 model Store {
-  id        String   @id @default(cuid())
-  name      String
-  code      String   @unique
-  city      String?
-  state     String?
-  phone     String?
-  isActive  Boolean  @default(true)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id              String    @id @default(cuid())
+  name            String
+  code            String    @unique
+  // INHOUSE = the company's own store run by managers; FRANCHISE = a partner's shop.
+  type            StoreType @default(INHOUSE)
+  addressLine     String?
+  pincode         String?
+  city            String?
+  state           String?
+  phone           String?
+  lat             Float?
+  lng             Float?
+  // Orders within this distance can be routed here.
+  serviceRadiusKm Int       @default(15)
+  // Pincodes this store always serves, regardless of distance.
+  servicePincodes String[]  @default([])
+  // Admin's cut (percent) of this franchise's print revenue.
+  commissionPct   Decimal   @default(0) @db.Decimal(5, 2)
+  isActive        Boolean   @default(true)
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
 
   managers User[]
   orders   Order[]
@@ -141,9 +175,9 @@ model Store {
 
 // A ready-made question paper the admin lists for sale.
 model Paper {
-  id          String   @id @default(cuid())
+  id          String  @id @default(cuid())
   title       String
-  slug        String   @unique
+  slug        String  @unique
   description String?
   subject     String?
   board       String? // e.g. CBSE / ICSE / State
@@ -152,9 +186,9 @@ model Paper {
   coverImage  String?
   previewText String?
 
-  price       Decimal @db.Decimal(10, 2) // base price
+  price        Decimal   @db.Decimal(10, 2) // base price
   // Per-paper scheduled sale (the "by-default sale time" model)
-  salePrice   Decimal? @db.Decimal(10, 2)
+  salePrice    Decimal?  @db.Decimal(10, 2)
   saleStartsAt DateTime?
   saleEndsAt   DateTime?
 
@@ -173,8 +207,9 @@ model Paper {
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
 
-  orderItems OrderItem[]
+  orderItems  OrderItem[]
   seriesLinks TestSeriesPaper[]
+  drafts      Draft[]
 
   @@index([subject])
   @@index([board])
@@ -200,7 +235,7 @@ model TestSeries {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  papers      TestSeriesPaper[]
+  papers TestSeriesPaper[]
 
   @@index([isActive])
 }
@@ -229,11 +264,37 @@ model Document {
   fileName        String
   fileSize        Int?
   pages           Int?
+  // Set when this file was made by editing a bought paper: the buyer may print
+  // it but never download it, the same as the paper itself.
+  sourcePaperId   String?
   createdAt       DateTime        @default(now())
 
   orderItems OrderItem[]
+  drafts     Draft[]
 
   @@index([userId])
+}
+
+// A user's edit of a paper before printing: overlays on a bought paper or an
+// uploaded PDF, or a whole generated question paper.
+model Draft {
+  id         String    @id @default(cuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  kind       DraftKind
+  paperId    String?
+  paper      Paper?    @relation(fields: [paperId], references: [id], onDelete: Cascade)
+  documentId String?
+  document   Document? @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  title      String
+  data       Json
+  pages      Int?
+  // The last printable file made from this draft, replaced on the next render if no order used it.
+  outputId   String?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@index([userId, updatedAt])
 }
 
 // Coupons (the "coupon/discount model").
@@ -258,29 +319,29 @@ model Coupon {
 
 // Singleton-ish config for print pricing model. Row with id = "default".
 model PrintConfig {
-  id            String   @id @default("default")
-  perPageBW     Decimal  @db.Decimal(10, 2) @default(2.00)
-  perPageColor  Decimal  @db.Decimal(10, 2) @default(8.00)
-  bindingCost   Decimal  @db.Decimal(10, 2) @default(30.00)
-  minCharge     Decimal  @db.Decimal(10, 2) @default(20.00)
-  doubleSidedDiscountPct Decimal @db.Decimal(5, 2) @default(15.00)
-  currency      String   @default("INR")
-  updatedAt     DateTime @updatedAt
+  id                     String   @id @default("default")
+  perPageBW              Decimal  @default(2.00) @db.Decimal(10, 2)
+  perPageColor           Decimal  @default(8.00) @db.Decimal(10, 2)
+  bindingCost            Decimal  @default(30.00) @db.Decimal(10, 2)
+  minCharge              Decimal  @default(20.00) @db.Decimal(10, 2)
+  doubleSidedDiscountPct Decimal  @default(15.00) @db.Decimal(5, 2)
+  currency               String   @default("INR")
+  updatedAt              DateTime @updatedAt
 }
 
 model Order {
-  id          String        @id @default(cuid())
-  orderNumber String        @unique
-  userId      String
-  user        User          @relation(fields: [userId], references: [id])
-  type        OrderType
+  id            String        @id @default(cuid())
+  orderNumber   String        @unique
+  userId        String
+  user          User          @relation("OrderCustomer", fields: [userId], references: [id])
+  type          OrderType
   // Orders are only ever created once payment succeeds, so PLACED is the
   // initial state — there is no pending-payment order.
-  status      OrderStatus   @default(PLACED)
+  status        OrderStatus   @default(PLACED)
   paymentStatus PaymentStatus
 
   subtotal Decimal @db.Decimal(10, 2)
-  discount Decimal @db.Decimal(10, 2) @default(0)
+  discount Decimal @default(0) @db.Decimal(10, 2)
   total    Decimal @db.Decimal(10, 2)
   currency String  @default("INR")
 
@@ -296,8 +357,21 @@ model Order {
   couponCode String?
 
   // Which store fulfils this order (auto-routed at checkout; admin can reassign).
-  storeId String?
-  store   Store?  @relation(fields: [storeId], references: [id])
+  storeId         String?
+  store           Store?       @relation(fields: [storeId], references: [id])
+  routedBy        RouteMethod?
+  routeDistanceKm Float?
+
+  // The in-house manager working on this order (null = in the shared pool).
+  assignedToId String?
+  assignedTo   User?     @relation("OrderAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+  assignedAt   DateTime?
+
+  // Finance split, fixed when the order is placed. printAmount is the print revenue after its share of the coupon.
+  printAmount   Decimal  @default(0) @db.Decimal(10, 2)
+  commissionPct Decimal? @db.Decimal(5, 2)
+  platformCut   Decimal  @default(0) @db.Decimal(10, 2)
+  storeEarning  Decimal  @default(0) @db.Decimal(10, 2)
 
   // Payment (Razorpay)
   razorpayOrderId   String?
@@ -305,15 +379,19 @@ model Order {
   razorpaySignature String?
 
   // Shipping (for print + delivery of purchased papers if physical)
-  shipName    String
-  shipPhone   String
-  shipEmail   String?
-  shipLine1   String
-  shipLine2   String?
-  shipCity    String
-  shipState   String
-  shipPincode String
-  notes       String?
+  shipName       String
+  shipPhone      String
+  shipEmail      String?
+  shipLine1      String
+  shipLine2      String?
+  shipCity       String
+  shipState      String
+  shipPincode    String
+  shipLat        Float?
+  shipLng        Float?
+  // GPS (customer's device) or PINCODE (looked up from the pincode).
+  locationSource String?
+  notes          String?
 
   items OrderItem[]
 
@@ -324,6 +402,7 @@ model Order {
   @@index([status])
   @@index([type])
   @@index([storeId])
+  @@index([assignedToId])
 }
 
 model OrderItem {

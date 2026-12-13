@@ -119,10 +119,49 @@ export function serializeOrder(order) {
       seriesTitle: it.seriesTitle || null,
       paperViewable: it.paper ? it.paper.viewable : null,
       paperSlug: it.paper ? it.paper.slug : null,
+      editedFromPaperId: it.document?.sourcePaperId || null,
     })),
     user: order.user ? { id: order.user.id, name: order.user.name, email: order.user.email } : undefined,
+    ...fulfilmentFields(order),
+    finance: financeFields(order),
     createdAt: order.createdAt,
     updatedAt: order.updatedAt,
+  };
+}
+
+// Which store fulfils an order, how it was chosen, and who is working on it.
+function fulfilmentFields(order) {
+  return {
+    storeId: order.storeId || null,
+    store: order.store ? { id: order.store.id, name: order.store.name, code: order.store.code, type: order.store.type, city: order.store.city } : null,
+    routedBy: order.routedBy || null,
+    routeDistanceKm: order.routeDistanceKm ?? null,
+    locationSource: order.locationSource || null,
+    assignedTo: order.assignedTo ? { id: order.assignedTo.id, name: order.assignedTo.name } : null,
+    assignedToId: order.assignedToId || null,
+    assignedAt: order.assignedAt || null,
+  };
+}
+
+// The order's money split between the admin and the fulfilling store.
+function financeFields(order) {
+  return {
+    printAmount: num(order.printAmount) ?? 0,
+    commissionPct: num(order.commissionPct),
+    platformCut: num(order.platformCut) ?? 0,
+    storeEarning: num(order.storeEarning) ?? 0,
+  };
+}
+
+/** Franchise partner's view: what to print and deliver, plus their share of the money. */
+export function serializeOrderForFranchise(order) {
+  const base = serializeOrderForManager(order);
+  const prices = new Map((order.items || []).map((it) => [it.id, it]));
+  return {
+    ...base,
+    items: base.items.map((it) => ({ ...it, unitPrice: num(prices.get(it.id).unitPrice), lineTotal: num(prices.get(it.id).lineTotal) })),
+    routeDistanceKm: order.routeDistanceKm ?? null,
+    finance: financeFields(order),
   };
 }
 
@@ -147,6 +186,9 @@ export function serializeOrderForManager(order) {
       pincode: order.shipPincode,
     },
     notes: order.notes,
+    assignedTo: order.assignedTo ? { id: order.assignedTo.id, name: order.assignedTo.name } : null,
+    assignedToId: order.assignedToId || null,
+    assignedAt: order.assignedAt || null,
     // Managers only ever handle the PRINT items (never the buyer's digital papers), and never see money.
     items: printItems.map((it) => ({
       id: it.id,

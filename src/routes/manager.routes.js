@@ -9,6 +9,7 @@ import { serializeOrderForManager, serializeOrderForManagerBill } from '../utils
 import { changeOrderStatus } from '../lib/orderStatus.js';
 import { getPrintConfig } from './config.routes.js';
 import { parsePagination, paginate, containsInsensitive } from '../utils/pagination.js';
+import { autoAssign, releaseManagerOrders, PRINTING_STAGE } from '../lib/stores.js';
 
 const router = Router();
 // The manager portal is MANAGER-only. Admins have their own dashboard and have
@@ -50,17 +51,37 @@ function dateWhere(from, to) {
   return r.gte || r.lt ? r : undefined;
 }
 
-// GET /api/manager/orders?status=&q=&from=&to=&page=&pageSize=
+const withAssignee = { items: true, assignedTo: { select: { id: true, name: true } } };
+
+// Limits an ordinary manager to their own orders (mine) or the unassigned ones (pool).
+function assignmentScope(req, view) {
+  if (req.user.isPrimaryManager) {
+    if (view === 'mine') return { assignedToId: req.user.id };
+    if (view === 'pool') return { assignedToId: null };
+    if (req.query.assignee === 'none') return { assignedToId: null };
+    if (req.query.assignee) return { assignedToId: String(req.query.assignee) };
+    return {};
+  }
+  return view === 'pool' ? { assignedToId: null } : { assignedToId: req.user.id };
+}
+
+// An ordinary manager may open an order only if it is theirs or still in the pool.
+function canSee(req, order) {
+  return req.user.isPrimaryManager || !order.assignedToId || order.assignedToId === req.user.id;
+}
+
+// GET /api/manager/orders?view=mine|pool|all&assignee=&status=&q=&from=&to=&page=&pageSize=
 router.get(
   '/orders',
   asyncHandler(async (req, res) => {
-    const { status, q, from, to } = req.query;
+    const { status, q, from, to, view } = req.query;
     const { page, pageSize, skip, take } = parsePagination(req.query, { defaultPageSize: 12 });
     const viewable = managerViewable(req);
     const where = {
       status: status && viewable.includes(status) ? status : { in: managerQueue(req) },
       paymentStatus: { in: MGR_PAYMENT },
       ...storeScope(req),
+      ...assignmentScope(req, view),
     };
     const range = dateWhere(from, to);
     if (range) where.createdAt = range;
@@ -70,26 +91,31 @@ router.get(
       where.OR = [{ orderNumber: containsInsensitive(term) }, { items: { some: { title: containsInsensitive(term) } } }];
     }
     const [orders, total] = await Promise.all([
-      prisma.order.findMany({ where, orderBy: { createdAt: 'asc' }, skip, take, include: { items: true } }),
+      prisma.order.findMany({ where, orderBy: { createdAt: 'asc' }, skip, take, include: withAssignee }),
       prisma.order.count({ where }),
     ]);
     res.json(paginate(orders.map((o) => serializeOrderForManager(o)), total, page, pageSize));
   })
 );
 
-// GET /api/manager/stats -> simple fulfilment board counts
+// GET /api/manager/stats?view=&assignee= -> status counts for the current view, plus mine/pool totals
 router.get(
   '/stats',
   asyncHandler(async (req, res) => {
     const viewable = managerViewable(req);
     const groups = await prisma.order.groupBy({
       by: ['status'],
-      where: { paymentStatus: { in: MGR_PAYMENT }, status: { in: viewable }, ...storeScope(req) },
+      where: { paymentStatus: { in: MGR_PAYMENT }, status: { in: viewable }, ...storeScope(req), ...assignmentScope(req, req.query.view) },
       _count: { _all: true },
     });
     const counts = Object.fromEntries(viewable.map((s) => [s, 0]));
     groups.forEach((g) => (counts[g.status] = g._count._all));
-    res.json({ counts });
+    const printing = { paymentStatus: { in: MGR_PAYMENT }, status: { in: PRINTING_STAGE }, ...storeScope(req) };
+    const [mine, pool] = await Promise.all([
+      prisma.order.count({ where: { ...printing, assignedToId: req.user.id } }),
+      prisma.order.count({ where: { ...printing, assignedToId: null } }),
+    ]);
+    res.json({ counts, mine, pool });
   })
 );
 
@@ -100,9 +126,9 @@ router.get(
     // Ordinary managers can't open printed-and-beyond orders (not in their queue).
     const order = await prisma.order.findFirst({
       where: { id: req.params.id, paymentStatus: { in: MGR_PAYMENT }, status: { in: managerViewable(req) }, ...storeScope(req) },
-      include: { items: true },
+      include: withAssignee,
     });
-    if (!order) throw new ApiError(404, 'Order not found');
+    if (!order || !canSee(req, order)) throw new ApiError(404, 'Order not found');
     res.json({ data: serializeOrderForManager(order) });
   })
 );
@@ -122,8 +148,88 @@ router.patch(
     const order = await prisma.order.findFirst({
       where: { id: req.params.id, paymentStatus: { in: MGR_PAYMENT }, status: { in: managerViewable(req) }, ...storeScope(req) },
     });
+    if (!order || !canSee(req, order)) throw new ApiError(404, 'Order not found');
+    // Only the manager an order is assigned to works on it; the primary manager can step in on any order.
+    if (!req.user.isPrimaryManager && order.assignedToId !== req.user.id) {
+      throw new ApiError(409, 'Claim this order before working on it.');
+    }
+    const updated = await changeOrderStatus({ order, status: req.body.status, include: withAssignee });
+    res.json({ data: serializeOrderForManager(updated) });
+  })
+);
+
+/* ============================ ASSIGNMENT ============================ */
+const claimable = (req, id) => ({ id, paymentStatus: { in: MGR_PAYMENT }, status: { in: PRINTING_STAGE }, ...storeScope(req) });
+
+// POST /api/manager/orders/:id/claim -> take an order from the pool
+router.post(
+  '/orders/:id/claim',
+  asyncHandler(async (req, res) => {
+    const { count } = await prisma.order.updateMany({
+      where: { ...claimable(req, req.params.id), assignedToId: null },
+      data: { assignedToId: req.user.id, assignedAt: new Date() },
+    });
+    const order = await prisma.order.findFirst({ where: claimable(req, req.params.id), include: withAssignee });
     if (!order) throw new ApiError(404, 'Order not found');
-    const updated = await changeOrderStatus({ order, status: req.body.status, include: { items: true } });
+    if (!count && order.assignedToId !== req.user.id) {
+      throw new ApiError(409, `${order.assignedTo?.name || 'Another manager'} already took this order.`);
+    }
+    res.json({ data: serializeOrderForManager(order) });
+  })
+);
+
+// POST /api/manager/orders/:id/release -> put your order back in the pool
+router.post(
+  '/orders/:id/release',
+  asyncHandler(async (req, res) => {
+    const { count } = await prisma.order.updateMany({
+      where: { ...claimable(req, req.params.id), assignedToId: req.user.id },
+      data: { assignedToId: null, assignedAt: null },
+    });
+    if (!count) throw new ApiError(409, 'Only an order assigned to you can be released.');
+    const order = await prisma.order.findFirst({ where: claimable(req, req.params.id), include: withAssignee });
+    res.json({ data: serializeOrderForManager(order) });
+  })
+);
+
+// GET /api/manager/assignees -> active managers and how many orders each is printing (primary only)
+router.get(
+  '/assignees',
+  requirePrimaryManager,
+  asyncHandler(async (req, res) => {
+    const managers = await prisma.user.findMany({
+      where: { role: 'MANAGER', isActive: true, ...storeScope(req) },
+      orderBy: [{ isPrimaryManager: 'desc' }, { name: 'asc' }],
+      select: { id: true, name: true, isPrimaryManager: true },
+    });
+    const load = await prisma.order.groupBy({
+      by: ['assignedToId'],
+      where: { assignedToId: { in: managers.map((m) => m.id) }, status: { in: PRINTING_STAGE } },
+      _count: { _all: true },
+    });
+    const open = new Map(load.map((g) => [g.assignedToId, g._count._all]));
+    res.json({ data: managers.map((m) => ({ ...m, openOrders: open.get(m.id) ?? 0 })) });
+  })
+);
+
+// PATCH /api/manager/orders/:id/assign { managerId | null } -> hand an order to a manager, or back to the pool (primary only)
+router.patch(
+  '/orders/:id/assign',
+  requirePrimaryManager,
+  validate(z.object({ managerId: z.string().nullable() })),
+  asyncHandler(async (req, res) => {
+    const order = await prisma.order.findFirst({ where: claimable(req, req.params.id) });
+    if (!order) throw new ApiError(404, 'Only an order that is still being printed can be reassigned.');
+    const { managerId } = req.body;
+    if (managerId) {
+      const m = await prisma.user.findFirst({ where: { id: managerId, role: 'MANAGER', isActive: true, ...storeScope(req) } });
+      if (!m) throw new ApiError(404, 'Manager not found or inactive');
+    }
+    const updated = await prisma.order.update({
+      where: { id: order.id },
+      data: { assignedToId: managerId, assignedAt: managerId ? new Date() : null },
+      include: withAssignee,
+    });
     res.json({ data: serializeOrderForManager(updated) });
   })
 );
@@ -486,6 +592,8 @@ router.patch(
     if (demoting || deactivating) await assertNotLastPrimary(req, target);
 
     const user = await prisma.user.update({ where: { id: target.id }, data, select: staffSelect });
+    // A deactivated manager's unfinished orders go to the other managers.
+    if (deactivating) await releaseManagerOrders(target.id);
     res.json({ data: serializeStaff(user) });
   })
 );
@@ -497,7 +605,8 @@ router.delete(
   asyncHandler(async (req, res) => {
     const target = await loadStoreManager(req, req.params.id);
     await assertNotLastPrimary(req, target);
-    // Managers never own orders, so a hard delete is safe.
+    // Their unfinished orders go to the other managers; finished ones keep no assignee.
+    await releaseManagerOrders(target.id);
     await prisma.user.delete({ where: { id: target.id } });
     res.json({ deleted: true });
   })

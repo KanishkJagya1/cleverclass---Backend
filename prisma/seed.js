@@ -76,8 +76,8 @@ async function main() {
     update: { name: 'CleverClass Store', isActive: true },
     create: { code: 'MAIN', name: 'CleverClass Store', isActive: true },
   });
-  // Retire any legacy stores from the old multi-store model.
-  await prisma.store.updateMany({ where: { code: { not: 'MAIN' } }, data: { isActive: false } });
+  // Retire any legacy in-house stores from the old multi-store model (franchise stores are left alone).
+  await prisma.store.updateMany({ where: { code: { not: 'MAIN' }, type: 'INHOUSE' }, data: { isActive: false } });
   console.log('  ✔ Default store: MAIN (CleverClass Store)');
 
   const admin = await upsertUser({
@@ -106,20 +106,34 @@ async function main() {
     isPrimaryManager: false,
   });
   await upsertUser({
-    name: 'Demo Student',
-    email: 'student@cleverclass.com',
-    password: 'Student@123',
+    name: 'Demo User',
+    email: 'user@cleverclass.com',
+    password: 'User@123',
     role: 'USER',
     phone: '9000000003',
   });
   console.log(`  ✔ Admin: ${admin.email} / ${env.seed.adminPassword}`);
   console.log(`  ✔ Primary manager: ${manager.email} / ${env.seed.managerPassword}`);
   console.log('  ✔ Ordinary manager: manager2@cleverclass.com / Manager@123');
-  console.log('  ✔ Demo user: student@cleverclass.com / Student@123');
+  console.log('  ✔ Demo user: user@cleverclass.com / User@123');
+
+  // Demo franchise partner, created once with its own paused store so it never takes real orders until the admin turns it on.
+  const demoPartner = await prisma.user.findUnique({ where: { email: 'franchise@cleverclass.com' } });
+  if (demoPartner) {
+    await prisma.user.update({ where: { id: demoPartner.id }, data: { passwordHash: await bcrypt.hash('Franchise@123', 10) } });
+  } else {
+    const demoStore = await prisma.store.upsert({
+      where: { code: 'FR-DEMO' },
+      update: {},
+      create: { code: 'FR-DEMO', name: 'Demo Franchise Store', type: 'FRANCHISE', isActive: false, commissionPct: 10, serviceRadiusKm: 15 },
+    });
+    await upsertUser({ name: 'Demo Franchise Partner', email: 'franchise@cleverclass.com', password: 'Franchise@123', role: 'FRANCHISE', phone: '9000000005', storeId: demoStore.id });
+  }
+  console.log('  ✔ Demo franchise partner: franchise@cleverclass.com / Franchise@123');
 
   // Consolidate legacy data onto the single default store.
   await prisma.user.updateMany({ where: { role: 'MANAGER', NOT: { storeId: store.id } }, data: { storeId: store.id } });
-  await prisma.order.updateMany({ where: { storeId: { not: null }, NOT: { storeId: store.id } }, data: { storeId: store.id } });
+  await prisma.order.updateMany({ where: { storeId: { not: null }, NOT: { storeId: store.id }, store: { is: { type: 'INHOUSE' } } }, data: { storeId: store.id } });
   await prisma.order.updateMany({ where: { type: 'PRINT', storeId: null }, data: { storeId: store.id } });
 
   // Print config

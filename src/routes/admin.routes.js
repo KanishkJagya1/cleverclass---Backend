@@ -13,6 +13,11 @@ import { fetchRemotePdf, fetchRemoteImage } from '../utils/remotePdf.js';
 import { changeOrderStatus, resolveRefund } from '../lib/orderStatus.js';
 import { getPrintConfig } from './config.routes.js';
 import { parsePagination, paginate, containsInsensitive } from '../utils/pagination.js';
+import { financeRows, platformTotals, byStore, byMonth, storeTotals, dayRange } from '../lib/finance.js';
+import { financeSplit, autoAssign, PRINTING_STAGE } from '../lib/stores.js';
+import { lookupPincode } from '../lib/geo.js';
+import bcrypt from 'bcryptjs';
+import { customAlphabet } from 'nanoid';
 
 const router = Router();
 router.use(requireAuth, requireRole('ADMIN'));
@@ -38,7 +43,7 @@ router.get(
       prisma.order.findMany({
         take: 8,
         orderBy: { createdAt: 'desc' },
-        include: { items: true, user: true },
+        include: { items: true, user: true, store: true },
       }),
     ]);
 
@@ -709,9 +714,12 @@ function applyDateRange(where, from, to, field = 'createdAt') {
   if (range.gte || range.lt) where[field] = range;
 }
 
-// Build an order WHERE clause from status/type/stage/date/search query params.
-function buildOrderWhere({ status, type, stage, q, from, to }) {
+const orderInclude = { items: true, user: true, store: true, assignedTo: { select: { id: true, name: true } } };
+
+// Build an order WHERE clause from status/type/stage/store/date/search query params.
+function buildOrderWhere({ status, type, stage, q, from, to, storeId }) {
   const where = {};
+  if (storeId) where.storeId = storeId;
   if (status) where.status = status;
   if (type) where.type = type;
   // stage=fulfilment -> paid orders still actively moving through the print/ship pipeline
@@ -754,11 +762,11 @@ function applyOrderSearch(where, q) {
 router.get(
   '/orders',
   asyncHandler(async (req, res) => {
-    const { status, type, stage, q, from, to } = req.query;
+    const { status, type, stage, q, from, to, storeId } = req.query;
     const { page, pageSize, skip, take } = parsePagination(req.query, { defaultPageSize: 10 });
-    const where = buildOrderWhere({ status, type, stage, q, from, to });
+    const where = buildOrderWhere({ status, type, stage, q, from, to, storeId });
     const [orders, total] = await Promise.all([
-      prisma.order.findMany({ where, orderBy: { createdAt: 'desc' }, skip, take, include: { items: true, user: true } }),
+      prisma.order.findMany({ where, orderBy: { createdAt: 'desc' }, skip, take, include: orderInclude }),
       prisma.order.count({ where }),
     ]);
     res.json(paginate(orders.map((o) => serializeOrder(o)), total, page, pageSize));
@@ -770,7 +778,7 @@ router.get(
   asyncHandler(async (req, res) => {
     const order = await prisma.order.findUnique({
       where: { id: req.params.id },
-      include: { items: true, user: true },
+      include: orderInclude,
     });
     if (!order) throw new ApiError(404, 'Order not found');
     res.json({ data: serializeOrder(order) });
@@ -790,9 +798,31 @@ router.patch(
     const order = await changeOrderStatus({
       order: existing,
       status: req.body.status,
-      include: { items: true, user: true },
+      include: orderInclude,
     });
     res.json({ data: serializeOrder(order) });
+  })
+);
+
+// PATCH /api/admin/orders/:id/store { storeId } -> send an order that is not yet printed to another store
+router.patch(
+  '/orders/:id/store',
+  validate(z.object({ storeId: z.string() })),
+  asyncHandler(async (req, res) => {
+    const order = await prisma.order.findUnique({ where: { id: req.params.id }, include: { items: true } });
+    if (!order) throw new ApiError(404, 'Order not found');
+    if (!order.items.some((i) => i.kind === 'PRINT')) throw new ApiError(400, 'This order has nothing to print.');
+    if (!PRINTING_STAGE.includes(order.status)) throw new ApiError(409, 'Only an order that has not been printed yet can move to another store.');
+    const store = await prisma.store.findFirst({ where: { id: req.body.storeId, isActive: true } });
+    if (!store) throw new ApiError(404, 'Store not found or inactive');
+    const finance = financeSplit(store, order.items, order.subtotal, order.discount);
+    await prisma.order.update({
+      where: { id: order.id },
+      data: { storeId: store.id, routedBy: 'MANUAL', routeDistanceKm: null, assignedToId: null, assignedAt: null, ...finance },
+    });
+    await autoAssign(order.id);
+    const updated = await prisma.order.findUnique({ where: { id: order.id }, include: orderInclude });
+    res.json({ data: serializeOrder(updated) });
   })
 );
 
@@ -807,7 +837,7 @@ router.get(
     applyDateRange(where, from, to, 'refundInitiatedAt');
     applyOrderSearch(where, q);
     const [orders, total] = await Promise.all([
-      prisma.order.findMany({ where, orderBy: { refundInitiatedAt: 'desc' }, skip, take, include: { items: true, user: true } }),
+      prisma.order.findMany({ where, orderBy: { refundInitiatedAt: 'desc' }, skip, take, include: orderInclude }),
       prisma.order.count({ where }),
     ]);
     res.json(paginate(orders.map((o) => serializeOrder(o)), total, page, pageSize));
@@ -822,7 +852,7 @@ router.patch(
     const order = await resolveRefund({
       orderId: req.params.id,
       action: req.body.action,
-      include: { items: true, user: true },
+      include: orderInclude,
     });
     res.json({ data: serializeOrder(order) });
   })
@@ -907,12 +937,225 @@ router.patch(
     if (target.role === 'MANAGER') {
       throw new ApiError(403, 'Managers are managed by the store’s primary manager.');
     }
+    if (target.role === 'FRANCHISE') {
+      throw new ApiError(403, 'Franchise partners are managed from the Stores page.');
+    }
     const user = await prisma.user.update({
       where: { id: req.params.id },
       data: { isActive: req.body.isActive },
       select: userSelect,
     });
     res.json({ data: user });
+  })
+);
+
+/* ============================== STORES & FRANCHISES ============================== */
+const storeCode = customAlphabet('ABCDEFGHJKMNPQRSTUVWXYZ23456789', 5);
+const pincodeList = z.array(z.string().regex(/^\d{6}$/, 'Each pincode must be 6 digits')).max(500);
+
+const storeFields = {
+  name: z.string().min(2).max(80),
+  addressLine: z.string().max(200).nullable().optional(),
+  pincode: z.string().regex(/^\d{6}$/, 'Pincode must be 6 digits').nullable().optional(),
+  city: z.string().max(80).nullable().optional(),
+  state: z.string().max(80).nullable().optional(),
+  phone: z.string().max(20).nullable().optional(),
+  lat: z.number().min(6).max(37.5).nullable().optional(),
+  lng: z.number().min(68).max(97.5).nullable().optional(),
+  serviceRadiusKm: z.number().int().min(1).max(500).optional(),
+  servicePincodes: pincodeList.optional(),
+  commissionPct: z.number().min(0).max(100).optional(),
+  isActive: z.boolean().optional(),
+};
+
+const partnerFields = z.object({
+  name: z.string().min(2).max(80),
+  email: z.string().email(),
+  phone: z.string().min(6).max(20).optional(),
+  password: z.string().min(6).max(72),
+});
+
+// Fills a store's missing city, state and map point from its pincode.
+function withPincodeDefaults(data) {
+  const hit = data.pincode ? lookupPincode(data.pincode) : null;
+  if (!hit) return data;
+  return {
+    ...data,
+    city: data.city || hit.district,
+    state: data.state || hit.state,
+    lat: data.lat ?? hit.lat,
+    lng: data.lng ?? hit.lng,
+  };
+}
+
+// A store as the admin sees it, with its partner account and staff count.
+function serializeStore(st, extra = {}) {
+  const partner = (st.managers || []).find((u) => u.role === 'FRANCHISE') || null;
+  return {
+    id: st.id,
+    name: st.name,
+    code: st.code,
+    type: st.type,
+    addressLine: st.addressLine,
+    pincode: st.pincode,
+    city: st.city,
+    state: st.state,
+    phone: st.phone,
+    lat: st.lat,
+    lng: st.lng,
+    serviceRadiusKm: st.serviceRadiusKm,
+    servicePincodes: st.servicePincodes,
+    commissionPct: Number(st.commissionPct),
+    isActive: st.isActive,
+    createdAt: st.createdAt,
+    partner: partner ? { id: partner.id, name: partner.name, email: partner.email, phone: partner.phone, isActive: partner.isActive } : null,
+    managerCount: (st.managers || []).filter((u) => u.role === 'MANAGER').length,
+    ...extra,
+  };
+}
+
+const storeInclude = { managers: { select: { id: true, name: true, email: true, phone: true, role: true, isActive: true } } };
+
+// GET /api/admin/stores -> every store with all-time earnings and open orders
+router.get(
+  '/stores',
+  asyncHandler(async (_req, res) => {
+    const [stores, rows, open] = await Promise.all([
+      prisma.store.findMany({ include: storeInclude, orderBy: [{ type: 'desc' }, { createdAt: 'asc' }] }),
+      financeRows({ storeId: { not: null } }),
+      prisma.order.groupBy({ by: ['storeId'], where: { status: { in: ['PLACED', 'PROCESSING', 'PRINTED', 'SHIPPED'] }, paymentStatus: { in: ['PAID', 'BYPASSED'] } }, _count: { _all: true } }),
+    ]);
+    const openBy = new Map(open.map((g) => [g.storeId, g._count._all]));
+    const data = stores.map((st) => serializeStore(st, { openOrders: openBy.get(st.id) ?? 0, totals: storeTotals(rows.filter((r) => r.storeId === st.id)) }));
+    res.json({ data });
+  })
+);
+
+// GET /api/admin/stores/:id?from=&to= -> one store with its earnings breakdown
+router.get(
+  '/stores/:id',
+  asyncHandler(async (req, res) => {
+    const st = await prisma.store.findUnique({ where: { id: req.params.id }, include: storeInclude });
+    if (!st) throw new ApiError(404, 'Store not found');
+    const range = dayRange(req.query.from, req.query.to);
+    const [rows, openOrders] = await Promise.all([
+      financeRows({ storeId: st.id, ...(range ? { createdAt: range } : {}) }),
+      prisma.order.count({ where: { storeId: st.id, status: { in: ['PLACED', 'PROCESSING', 'PRINTED', 'SHIPPED'] }, paymentStatus: { in: ['PAID', 'BYPASSED'] } } }),
+    ]);
+    res.json({ data: serializeStore(st, { openOrders, totals: storeTotals(rows), months: byMonth(rows) }) });
+  })
+);
+
+// POST /api/admin/stores -> open a franchise store together with its partner's login
+router.post(
+  '/stores',
+  validate(z.object({ ...storeFields, partner: partnerFields })),
+  asyncHandler(async (req, res) => {
+    const { partner, ...fields } = req.body;
+    if (await prisma.user.findUnique({ where: { email: partner.email } })) {
+      throw new ApiError(409, 'An account with this email already exists');
+    }
+    const passwordHash = await bcrypt.hash(partner.password, 10);
+    const data = withPincodeDefaults(fields);
+    const st = await prisma.$transaction(async (tx) => {
+      const created = await tx.store.create({ data: { ...data, type: 'FRANCHISE', code: `FR-${storeCode()}` } });
+      await tx.user.create({
+        data: { name: partner.name, email: partner.email, phone: partner.phone, passwordHash, role: 'FRANCHISE', storeId: created.id },
+      });
+      return tx.store.findUnique({ where: { id: created.id }, include: storeInclude });
+    });
+    res.status(201).json({ data: serializeStore(st) });
+  })
+);
+
+// PATCH /api/admin/stores/:id -> edit a store's details, location, coverage or commission
+router.patch(
+  '/stores/:id',
+  validate(z.object(storeFields).partial()),
+  asyncHandler(async (req, res) => {
+    const st = await prisma.store.findUnique({ where: { id: req.params.id } });
+    if (!st) throw new ApiError(404, 'Store not found');
+    const data = { ...req.body };
+    if (st.type === 'INHOUSE') {
+      delete data.commissionPct;
+      if (data.isActive === false) throw new ApiError(409, 'The main store cannot be switched off; it takes every order no franchise covers.');
+    }
+    if (data.pincode && data.pincode !== st.pincode) {
+      const hit = lookupPincode(data.pincode);
+      if (hit && data.lat === undefined && data.lng === undefined) Object.assign(data, { lat: hit.lat, lng: hit.lng });
+    }
+    const updated = await prisma.store.update({ where: { id: st.id }, data, include: storeInclude });
+    res.json({ data: serializeStore(updated) });
+  })
+);
+
+// PATCH /api/admin/stores/:id/partner -> edit the franchise partner's login (name, phone, password, active)
+router.patch(
+  '/stores/:id/partner',
+  validate(z.object({ name: z.string().min(2).max(80).optional(), phone: z.string().min(6).max(20).optional(), password: z.string().min(6).max(72).optional(), isActive: z.boolean().optional() })),
+  asyncHandler(async (req, res) => {
+    const partner = await prisma.user.findFirst({ where: { storeId: req.params.id, role: 'FRANCHISE' } });
+    if (!partner) throw new ApiError(404, 'This store has no franchise partner');
+    const { password, ...rest } = req.body;
+    const data = { ...rest, ...(password ? { passwordHash: await bcrypt.hash(password, 10) } : {}) };
+    await prisma.user.update({ where: { id: partner.id }, data });
+    const st = await prisma.store.findUnique({ where: { id: req.params.id }, include: storeInclude });
+    res.json({ data: serializeStore(st) });
+  })
+);
+
+/* ============================== FINANCE ============================== */
+
+// GET /api/admin/finance?from=&to= -> where the money came from and where it goes, by store and month
+router.get(
+  '/finance',
+  asyncHandler(async (req, res) => {
+    const range = dayRange(req.query.from, req.query.to);
+    const rows = await financeRows(range ? { createdAt: range } : {});
+    res.json({ totals: platformTotals(rows), stores: byStore(rows), months: byMonth(rows) });
+  })
+);
+
+// GET /api/admin/finance/orders?storeId=&type=INHOUSE|FRANCHISE&from=&to=&page= -> per-order split ledger
+router.get(
+  '/finance/orders',
+  asyncHandler(async (req, res) => {
+    const { page, pageSize, skip, take } = parsePagination(req.query, { defaultPageSize: 10 });
+    const range = dayRange(req.query.from, req.query.to);
+    const where = { paymentStatus: { in: ['PAID', 'BYPASSED', 'REFUNDED'] } };
+    if (range) where.createdAt = range;
+    if (req.query.storeId) where.storeId = String(req.query.storeId);
+    if (['INHOUSE', 'FRANCHISE'].includes(req.query.type)) where.store = { is: { type: req.query.type } };
+    const [orders, total] = await Promise.all([
+      prisma.order.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take,
+        select: {
+          id: true, orderNumber: true, type: true, status: true, paymentStatus: true, createdAt: true, total: true,
+          printAmount: true, commissionPct: true, platformCut: true, storeEarning: true,
+          store: { select: { id: true, name: true, type: true } },
+        },
+      }),
+      prisma.order.count({ where }),
+    ]);
+    const data = orders.map((o) => ({
+      id: o.id,
+      orderNumber: o.orderNumber,
+      type: o.type,
+      status: o.status,
+      createdAt: o.createdAt,
+      counted: o.status !== 'CANCELLED' && o.paymentStatus !== 'REFUNDED',
+      store: o.store,
+      total: Number(o.total),
+      digitalAmount: Number(o.total) - Number(o.printAmount),
+      printAmount: Number(o.printAmount),
+      commissionPct: o.commissionPct == null ? null : Number(o.commissionPct),
+      platformCut: Number(o.platformCut),
+      storeEarning: Number(o.storeEarning),
+    }));
+    res.json(paginate(data, total, page, pageSize));
   })
 );
 

@@ -45,10 +45,10 @@ async function loadDoc(buffer) {
   }).promise;
 }
 
-function drawWatermark(ctx, w, h, text) {
+function drawWatermark(ctx, w, h, text, alpha = 0.16) {
   // Diagonal, repeating, semi-transparent tiles across the whole page.
   ctx.save();
-  ctx.globalAlpha = 0.16;
+  ctx.globalAlpha = alpha;
   ctx.fillStyle = '#1f47f5';
   ctx.font = `bold ${Math.round(w / 26)}px sans-serif`;
   ctx.textAlign = 'left';
@@ -63,7 +63,7 @@ function drawWatermark(ctx, w, h, text) {
 
   // A solid footer line so the identity is always legible.
   ctx.save();
-  ctx.globalAlpha = 0.55;
+  ctx.globalAlpha = Math.min(0.55, alpha * 3.4);
   ctx.fillStyle = '#111827';
   ctx.font = `${Math.round(w / 46)}px sans-serif`;
   ctx.fillText(text, 24, h - 22);
@@ -210,6 +210,45 @@ export async function renderOwnerPage(buffer, pageNum, watermarkText, { scale = 
 
     const png = await out.encode('png');
     return { png, pages };
+  } finally {
+    await doc.destroy();
+  }
+}
+
+// Every page's on-screen size in PDF points, rotation and crop applied.
+export async function pageSizes(buffer) {
+  const doc = await loadDoc(buffer);
+  try {
+    const out = [];
+    for (let n = 1; n <= doc.numPages; n++) {
+      const page = await doc.getPage(n);
+      const vp = page.getViewport({ scale: 1 });
+      out.push({ w: Math.round(vp.width * 100) / 100, h: Math.round(vp.height * 100) / 100 });
+      page.cleanup();
+    }
+    return out;
+  } finally {
+    await doc.destroy();
+  }
+}
+
+// One page as a PNG, watermarked only when a watermark is given.
+export async function renderPagePng(buffer, pageNum, { scale = 1.5, watermark = null, watermarkAlpha = 0.16 } = {}) {
+  const factory = new NodeCanvasFactory();
+  const doc = await loadDoc(buffer);
+  try {
+    const pages = doc.numPages;
+    const page = await doc.getPage(Math.min(Math.max(1, pageNum || 1), pages));
+    const viewport = page.getViewport({ scale });
+    const w = Math.ceil(viewport.width);
+    const h = Math.ceil(viewport.height);
+    const out = createCanvas(w, h);
+    const ctx = out.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    await page.render({ canvasContext: ctx, viewport, canvasFactory: factory }).promise;
+    if (watermark) drawWatermark(ctx, w, h, watermark, watermarkAlpha);
+    return { png: await out.encode('png'), pages };
   } finally {
     await doc.destroy();
   }

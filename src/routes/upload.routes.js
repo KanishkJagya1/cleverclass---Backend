@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import prisma from '../lib/prisma.js';
 import { asyncHandler, ApiError } from '../middleware/error.js';
-import { requireAuth } from '../middleware/auth.js';
+import { requireAuth, requireCustomer } from '../middleware/auth.js';
 import { uploadPdf } from '../middleware/upload.js';
 import { saveFile } from '../lib/storage.js';
 import { countPdfPages } from '../utils/pdf.js';
@@ -12,6 +12,7 @@ const router = Router();
 router.post(
   '/document',
   requireAuth,
+  requireCustomer,
   uploadPdf.single('file'),
   asyncHandler(async (req, res) => {
     if (!req.file) throw new ApiError(400, 'A PDF file is required (field name: file)');
@@ -48,6 +49,7 @@ router.post(
 router.get(
   '/documents',
   requireAuth,
+  requireCustomer,
   asyncHandler(async (req, res) => {
     const docs = await prisma.document.findMany({
       where: { userId: req.user.id },

@@ -48,6 +48,15 @@ export function requireRole(...roles) {
   };
 }
 
+// Require a customer (USER) account: staff accounts can view the shop but never buy.
+export function requireCustomer(req, _res, next) {
+  if (!req.user) return next(new ApiError(401, 'Authentication required'));
+  if (req.user.role !== 'USER') {
+    return next(new ApiError(403, "Staff accounts can't buy. Use a customer account to place orders."));
+  }
+  next();
+}
+
 /**
  * Require a PRIMARY store manager. Use after requireAuth. Primary managers own
  * print pricing, manager staff, and the priced print-order record — capabilities

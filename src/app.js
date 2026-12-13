@@ -20,6 +20,9 @@ import viewerRoutes from './routes/viewer.routes.js';
 import adminRoutes from './routes/admin.routes.js';
 import managerRoutes from './routes/manager.routes.js';
 import configRoutes from './routes/config.routes.js';
+import geoRoutes from './routes/geo.routes.js';
+import franchiseRoutes from './routes/franchise.routes.js';
+import draftRoutes from './routes/draft.routes.js';
 
 const app = express();
 
@@ -60,6 +63,9 @@ app.use('/api/view', viewerRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/manager', managerRoutes);
 app.use('/api/config', configRoutes);
+app.use('/api/geo', geoRoutes);
+app.use('/api/franchise', franchiseRoutes);
+app.use('/api/drafts', draftRoutes);
 
 app.use(notFound);
 app.use(errorHandler);

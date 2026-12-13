@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import prisma from '../lib/prisma.js';
 import { asyncHandler } from '../middleware/error.js';
-import { requireAuth } from '../middleware/auth.js';
+import { requireAuth, requireCustomer } from '../middleware/auth.js';
 import { validate } from '../utils/validate.js';
 import { evaluateCoupon, money } from '../utils/pricing.js';
 
@@ -12,6 +12,7 @@ const router = Router();
 router.post(
   '/validate',
   requireAuth,
+  requireCustomer,
   validate(z.object({ code: z.string().min(1), subtotal: z.number().nonnegative() })),
   asyncHandler(async (req, res) => {
     const { code, subtotal } = req.body;
